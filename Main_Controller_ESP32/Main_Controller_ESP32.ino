@@ -5,17 +5,38 @@
  *
  *  WHAT IT DOES
  *    Reads up to 8 quiz-chair seat switches, works out who jumped first,
- *    second, third..., beeps on the first jump, and reports it all over
- *    Bluetooth to EITHER:
- *      - the Android JumpJudge tablet app, OR
+ *    second, third..., beeps on the first jump, and reports it all to
+ *    whatever is connected:
+ *      - the Android JumpJudge tablet app,
  *      - the wireless Display Box (Display_Box_ESP32.ino), which stands in for
- *        the tablet.
+ *        the tablet, and/or
+ *      - the JumpJudge PC program on the USB cable, like J432 did.
+ *
+ *  CONNECTIONS  (all of them can be used at the same time)
+ *    BLE ....... works like the old box's HC-10 module: name "QuizBox5",
+ *                service FFE0, characteristic FFE1, and the messages are
+ *                passed straight through, 20 bytes at a time. One BLE device
+ *                at a time. When it disconnects, the box starts advertising
+ *                again so the next one can connect, just like the HC-10.
+ *    Classic ... Bluetooth Classic serial port (SPP), name "QuizBox5", exactly
+ *                as in the previous version. One device at a time.
+ *    USB ....... the old J432 PC protocol. The box sends J432's "hello" at
+ *                power-on, and the USB port switches from debug text to the
+ *                protocol as soon as the PC sends a message.
+ *
+ *    Every connection understands both message sets: the tablet's codes
+ *    (80-90) and the old J432 codes (0-10). The box answers each device in the
+ *    same set that device used. See "JUMPJUDGE MESSAGE PROTOCOL" below.
  *
  *  BOARD
  *    ESP32 DevKit with the ORIGINAL ESP32 chip (ESP32-WROOM-32).
- *    The ESP32-S2 / S3 / C3 / C6 chips have no Bluetooth Classic and won't work.
+ *    The ESP32-S2 / S3 / C3 / C6 chips have no Bluetooth Classic. To use one of
+ *    those, set ENABLE_CLASSIC to 0 below (BLE works on all of them).
  *    Arduino IDE: Boards Manager -> "esp32 by Espressif Systems",
- *    then Tools -> Board -> "ESP32 Dev Module".
+ *    then Tools -> Board -> "ESP32 Dev Module", and
+ *    Tools -> Partition Scheme -> "Huge APP (3MB No OTA/1MB SPIFFS)".
+ *    (With board package 3.x, BLE and Classic together are too big for the
+ *    default partition. With 4.x it just fits, but Huge APP leaves room.)
  *
  *  WIRING  (each switch goes between its pin and GND. No resistors needed:
  *           the ESP32's built-in pull-ups are used.)
@@ -26,53 +47,47 @@
  *      Chair 4 .... D27            Chair 8 .... D32
  *
  *      Reset button ... D15 -> GND   clears the jump order by hand
- *      Piezo buzzer ... D18 -> GND   beeps on the first jump
+ *      Piezo buzzer ... D18 -> GND   beeps on the first jump (BUZZER_PIN = -1 if none)
  *      Status LED ..... D2           the built-in LED on most DevKits
  *
  *    (*) D12 is a "boot strapping" pin. A switch to GND is fine, but never
  *        add an external pull-UP resistor to D12 or the board won't boot.
  *
- *  BLUETOOTH
- *    Bluetooth Classic serial port (SPP), device name "QuizBox5".
- *    Only ONE device can connect at a time: the tablet OR the Display Box.
+ *    Pins you can't use for seats: GPIO 6-11 (flash memory) and GPIO 34-39
+ *    (input only, no pull-up resistor, so a switch to GND won't work).
  *
  *  HOW A ROUND WORKS
  *    1. Everyone sits. All seats read "down".
  *    2. The first seat to come up gets rank 1 and the buzzer beeps.
  *       The next gets rank 2, and so on (up to 8).
  *    3. When everyone is seated again (and at least 0.5 s has passed since
- *       the first jump) the order clears by itself, unless the tablet or
- *       Display Box has turned on a latch (see LATCH_* below).
+ *       the first jump) the order clears by itself, unless a latch is on
+ *       (see LATCH_* below).
  *
  *  STATUS / TO-DO
  *    Search this file for "TODO". The full list is in README.md.
  * ============================================================================
  */
 
-#include "BluetoothSerial.h"
-
-#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
-#error "Bluetooth is not enabled. Choose an original-ESP32 board such as 'ESP32 Dev Module'."
-#endif
-#if !defined(CONFIG_BT_SPP_ENABLED)
-#error "Bluetooth Serial (SPP) is only available on the original ESP32 chip."
-#endif
-
 
 // ============================================================================
 //  SETTINGS - the things you're most likely to want to change
 // ============================================================================
 
-const char *BLUETOOTH_NAME = "QuizBox5";  // the name the tablet / Display Box connects to
+#define ENABLE_BLE      1   // 1 = act like the old box's HC-10 BLE module
+#define ENABLE_CLASSIC  1   // 1 = Bluetooth Classic serial port (the previous version's link)
+#define ENABLE_USB_PC   1   // 1 = speak the old J432 PC protocol on the USB cable
+
+const char *BLUETOOTH_NAME = "QuizBox5";  // the name the tablet / Display Box connects to (BLE and Classic)
 
 const int NUM_CHAIRS = 8;
 const int CHAIR_PINS[NUM_CHAIRS] = {13, 12, 14, 27, 26, 25, 33, 32};  // chair 1 ... chair 8
 const int RESET_BUTTON_PIN = 15;
-const int BUZZER_PIN       = 18;
+const int BUZZER_PIN       = 18;     // -1 if this box has no buzzer
 const int LED_PIN          = 2;
 
-const int JUMP_BEEP_HZ     = 2750;   // first-jump beep
-const int PRACTICE_BEEP_HZ = 1050;   // practice-mode "go!" beep
+const int JUMP_BEEP_HZ     = 2750;   // first-jump beep (J432's BeepTone)
+const int PRACTICE_BEEP_HZ = 1050;   // practice-mode "go!" beep (J432's BuzzTone)
 const unsigned long BEEP_LENGTH_MS = 100;
 
 const unsigned long DEBOUNCE_MS          = 10;    // a switch must be steady this long to count
@@ -84,16 +99,56 @@ const unsigned long PRACTICE_MAX_WAIT_MS = 6000;
 
 
 // ============================================================================
-//  JUMPJUDGE MESSAGE PROTOCOL
+//  LIBRARIES
 //
-//  Every message is wrapped in SLIP framing (see writeSLIP / readBluetooth).
-//  The first byte of a message says what kind of message it is.
-//
-//  These numbers (80-90) are what the Android tablet app uses.
-//  Codes marked (Display Box) are only used by the Display Box; the tablet
-//  never sends them.
+//  Works with the "esp32" board package 3.x and 4.x. Version 4.0 replaced the
+//  BLE library with a new one, so the BLE code below comes in two versions and
+//  the right one is picked automatically.
 // ============================================================================
 
+#if __has_include("esp_arduino_version.h")
+  #include "esp_arduino_version.h"
+#endif
+#ifndef ESP_ARDUINO_VERSION_MAJOR
+  #define ESP_ARDUINO_VERSION_MAJOR 2
+#endif
+#define NEW_BLE_LIBRARY (ESP_ARDUINO_VERSION_MAJOR >= 4)
+
+#if ENABLE_CLASSIC
+  #include "BluetoothSerial.h"
+  #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+    #error "Bluetooth is not enabled. Choose an original-ESP32 board such as 'ESP32 Dev Module'."
+  #endif
+  #if !defined(CONFIG_BT_SPP_ENABLED)
+    #error "Bluetooth Classic (SPP) is only available on the original ESP32 chip. Set ENABLE_CLASSIC to 0."
+  #endif
+#endif
+
+#if ENABLE_BLE
+  #if NEW_BLE_LIBRARY
+    #include <BLE.h>
+  #else
+    #include <BLEDevice.h>
+    #include <BLEServer.h>
+    #include <BLEUtils.h>
+    #include <BLE2902.h>
+  #endif
+#endif
+
+
+// ============================================================================
+//  JUMPJUDGE MESSAGE PROTOCOL
+//
+//  Every message is wrapped in SLIP framing (see sendMessage / receiveByte).
+//  The first byte of a message says what kind of message it is.
+//
+//  There are two message sets. The box works out which one each connected
+//  device speaks from the first message it sends, and answers in the same set.
+// ============================================================================
+
+// ---- Tablet message set (80-90): the Android tablet app and the Display Box.
+//      Codes marked (Display Box) are only used by the Display Box; the tablet
+//      never sends them.
 const byte JJ_RESET    = 80;  // tablet -> box : "hello". Box replies with VERSION_REPLY.
 const byte JJ_SETSTYLE = 81;  // tablet -> box : 1 byte. Bit N set = chair N+1's switch is inverted.
 const byte JJ_SETMASK  = 82;  // tablet -> box : 1 byte. Bit N set = chair N+1 is in use.
@@ -105,6 +160,8 @@ const byte JJ_SETORDER = 87;  // box -> tablet : 8 bytes, one per chair. See bui
 const byte JJ_SETTIMER = 88;  // (Display Box) box -> display : 16 bytes, 2 per chair (high byte first), milliseconds
 const byte JJ_VERSION  = 89;  // box -> tablet : the reply to JJ_RESET
 const byte JJ_PRACTICE = 90;  // (Display Box) display -> box : start a practice round
+                              //               box -> display : "go!" just sounded (only sent to a
+                              //               device that asked for practice, so the tablet never sees it)
 
 // Values for JJ_SETLATCH
 const byte LATCH_OFF    = 0;  // normal: the order clears by itself when everyone sits down
@@ -112,7 +169,7 @@ const byte LATCH_FREEZE = 1;  // tablet "lock": no new jumps are recorded and no
 const byte LATCH_HOLD   = 2;  // (Display Box) table quizzing: new jumps ARE recorded, but the
                               //       order is kept after everyone sits, until the latch is released
 // TODO: confirm what the tablet means by latch. "Freeze" is how the
-//       earlier ESP32 version behaved. The PC version (J432) behaves like "hold".
+//       earlier ESP32 version behaved. J432 and BleQuizBox behave like "hold".
 
 // The reply to JJ_RESET. Copied unchanged from the earlier ESP32 version,
 // which was tested against the tablet.
@@ -121,6 +178,25 @@ const byte LATCH_HOLD   = 2;  // (Display Box) table quizzing: new jumps ARE rec
 //       digit ("2" = 91) is missing. It may be off by one byte. If the tablet
 //       connects happily, leave it alone.
 const byte VERSION_REPLY[5] = {JJ_VERSION, 9, 30, 102, 79};
+
+// ---- Old J432 message set (0-10): the JumpJudge PC program, exactly as
+//      J432_Arduino.ino spoke it on its USB cable.
+const byte J432_RESET    = 0;   // box -> PC : sent once at power-on
+const byte J432_SETSTYLE = 1;   // PC -> box : 1 byte, one bit per seat (J432 bit order). Bit set = classic seat.
+const byte J432_SETMASK  = 2;   // PC -> box : 1 byte, one bit per seat. Bit set = in use.
+const byte J432_SETLATCH = 3;   // PC -> box : 0 = off, anything else = on (jumps still count, nothing clears)
+const byte J432_GETORDER = 4;   // PC -> box : (J432 never answered this)
+const byte J432_GETTIMER = 5;   // PC -> box : (J432 never answered this)
+const byte J432_SETSTATE = 6;   // box -> PC : 1 byte, one bit per seat. Bit set = seat is up.
+const byte J432_SETORDER = 7;   // box -> PC : 8 bytes, the jump rank of each seat, in J432's seat order
+const byte J432_SETTIMER = 8;   // (not used by J432)
+const byte J432_VERSION  = 9;   // PC -> box : request. Box replies 9 + "J432" in display font.
+const byte J432_PRACTICE = 10;  // (not used by J432)
+
+// J432's seat bit order and seat order, copied from J432_Arduino.ino (ChairBit, ChairMap).
+const byte J432_CHAIR_BIT[NUM_CHAIRS] = {0x80, 0x40, 0x20, 0x10, 0x01, 0x02, 0x04, 0x08};
+const byte J432_CHAIR_MAP[NUM_CHAIRS] = {4, 5, 6, 7, 3, 2, 1, 0};
+const byte J432_VERSION_REPLY[5] = {J432_VERSION, 0x1E, 0x66, 0x4F, 0x5B};  // "J", "4", "3", "2" (protocol 4.3.1)
 
 // SLIP framing bytes
 const byte SLIP_END     = 0xC0;  // marks the start/end of a message
@@ -131,18 +207,24 @@ const int  SLIP_MAX     = 100;   // longest message we accept
 
 const unsigned long NO_TIME = 0xFFFF;  // "no reaction time for this chair"
 
+// BLE: the HC-10 module's service and characteristic, and its packet size
+const uint16_t HC10_SERVICE_UUID = 0xFFE0;
+const uint16_t HC10_CHAR_UUID    = 0xFFE1;
+const int      BLE_CHUNK         = 20;   // the HC-10 sends at most 20 bytes per notification
+
 
 // ============================================================================
 //  STATE
 // ============================================================================
 
-BluetoothSerial SerialBT;
-
-// --- Settings sent by the tablet / Display Box ---
+// --- Settings sent by the tablet / Display Box / PC ---
 bool chairInUse[NUM_CHAIRS];      // false = empty seat, ignore it
 bool chairInverted[NUM_CHAIRS];   // false: switch CLOSED (pin LOW)  means "jumped"
                                   // true : switch OPEN   (pin HIGH) means "jumped"
 byte latchMode = LATCH_OFF;
+bool latchFromJ432 = false;       // the latch was turned on by a J432 (PC) device
+bool havePendingMask = false;     // J432: a mask that arrived while latched waits until the latch is off
+bool pendingMask[NUM_CHAIRS];
 
 // --- Debounced switch readings ---
 bool pinIsLow[NUM_CHAIRS];                // the steady (debounced) reading
@@ -167,23 +249,60 @@ unsigned long practiceBeepAt = 0;
 bool beeping = false;
 unsigned long beepEndsAt = 0;
 
-// --- Bluetooth ---
-byte rxMessage[SLIP_MAX];                 // message being received
-int  rxLength = 0;
-bool rxEscape = false;
-byte lastSent[1 + NUM_CHAIRS];            // the last status message sent
-unsigned long lastSendAt = 0;
-bool wasConnected = false;
-
 // --- Reset button ---
 bool resetIsPressed = false;
 bool resetRawPressed = false;
 unsigned long resetChangedAt = 0;
 
+// --- Connections ---
+enum { LINK_USB, LINK_CLASSIC, LINK_BLE, NUM_LINKS };
+const char *LINK_NAME[NUM_LINKS] = {"USB", "Classic", "BLE"};
+enum { DIALECT_TABLET, DIALECT_J432 };
+
+struct Link {
+  bool connected;                    // something is connected (USB: the PC has sent a message)
+  byte dialect;                      // which message set it speaks
+  bool wantsGo;                      // asked for practice: tell it when "go!" sounds
+  byte rx[SLIP_MAX];                 // message being received
+  int  rxLength;
+  bool rxEscape;
+  byte lastStatus[1 + NUM_CHAIRS];   // tablet set: the last status message sent
+  unsigned long lastSendAt;
+  bool sendNow;                      // send the status straight away (just connected)
+  byte lastSeatBits;                 // J432 set: the last seat state sent
+  bool seatBitsSent;
+};
+Link links[NUM_LINKS];
+
+#if ENABLE_CLASSIC
+BluetoothSerial SerialBT;
+#endif
+
+#if ENABLE_BLE
+#if NEW_BLE_LIBRARY
+BLECharacteristic bleChar;                // FFE1
+#else
+BLEServer *bleServer = nullptr;
+BLECharacteristic *bleChar = nullptr;     // FFE1
+#endif
+QueueHandle_t bleRxQueue;                // bytes written by the BLE device, waiting for loop()
+volatile bool bleConnected = false;       // set by the BLE callbacks
+volatile bool bleAdvertiseAgain = false;  // a device disconnected: advertise again
+unsigned long bleDisconnectedAt = 0;
+byte bleTx[256];                          // bytes waiting to go out as notifications
+int  bleTxLength = 0;
+#endif
+
 
 // ============================================================================
 //  HELPERS
 // ============================================================================
+
+// Debug text goes to the USB serial monitor, but only until a PC program
+// starts talking the J432 protocol on that cable.
+bool debugOn() {
+  return !links[LINK_USB].connected;
+}
 
 // Is this chair "up" (jumped) right now? Uses the debounced reading.
 bool chairIsUp(int chair) {
@@ -191,7 +310,7 @@ bool chairIsUp(int chair) {
 }
 
 void startBeep(int hz) {
-  tone(BUZZER_PIN, hz);
+  if (BUZZER_PIN >= 0) tone(BUZZER_PIN, hz);
   digitalWrite(LED_PIN, HIGH);
   beeping = true;
   beepEndsAt = millis() + BEEP_LENGTH_MS;
@@ -199,7 +318,7 @@ void startBeep(int hz) {
 
 void updateBeep() {
   if (beeping && (long)(millis() - beepEndsAt) >= 0) {
-    noTone(BUZZER_PIN);
+    if (BUZZER_PIN >= 0) noTone(BUZZER_PIN);
     digitalWrite(LED_PIN, LOW);
     beeping = false;
   }
@@ -219,27 +338,75 @@ void printOrder() {
 
 
 // ============================================================================
-//  SENDING  (box -> tablet / display)
+//  SENDING  (box -> tablet / display / PC)
 // ============================================================================
 
-// Send one message, wrapped in SLIP framing.
-void writeSLIP(const byte *data, int length) {
-  SerialBT.write(SLIP_END);
-  for (int i = 0; i < length; i++) {
-    if (data[i] == SLIP_END) {
-      SerialBT.write(SLIP_ESC);
-      SerialBT.write(SLIP_ESC_END);
-    } else if (data[i] == SLIP_ESC) {
-      SerialBT.write(SLIP_ESC);
-      SerialBT.write(SLIP_ESC_ESC);
-    } else {
-      SerialBT.write(data[i]);
-    }
-  }
-  SerialBT.write(SLIP_END);
+#if ENABLE_BLE
+// Queue bytes for the BLE device. They go out in bleFlush(), at most 20 bytes
+// per notification, the way the HC-10 passed its serial data through.
+void bleQueue(const byte *bytes, int n) {
+  if (bleTxLength + n > (int)sizeof(bleTx)) bleTxLength = 0;   // overflow: drop the backlog
+  memcpy(bleTx + bleTxLength, bytes, n);
+  bleTxLength += n;
 }
 
-// Build the JJ_SETORDER status message. One byte per chair:
+void bleFlush() {
+  if (!bleConnected || !bleChar) {
+    bleTxLength = 0;
+    return;
+  }
+  for (int offset = 0; offset < bleTxLength; offset += BLE_CHUNK) {
+    int n = min(BLE_CHUNK, bleTxLength - offset);
+#if NEW_BLE_LIBRARY
+    bleChar.setValue(bleTx + offset, n);
+    bleChar.notify(bleTx + offset, n);
+#else
+    bleChar->setValue(bleTx + offset, n);
+    bleChar->notify();
+#endif
+  }
+  bleTxLength = 0;
+}
+#endif
+
+// Raw bytes to one connection.
+void linkWrite(int link, const byte *bytes, int n) {
+  if (link == LINK_USB) {
+    Serial.write(bytes, n);
+  }
+#if ENABLE_CLASSIC
+  else if (link == LINK_CLASSIC) {
+    SerialBT.write(bytes, n);
+  }
+#endif
+#if ENABLE_BLE
+  else if (link == LINK_BLE) {
+    bleQueue(bytes, n);
+  }
+#endif
+}
+
+// Send one message to one connection, wrapped in SLIP framing.
+void sendMessage(int link, const byte *data, int length) {
+  byte frame[2 + 2 * SLIP_MAX];
+  int n = 0;
+  frame[n++] = SLIP_END;
+  for (int i = 0; i < length && i < SLIP_MAX; i++) {
+    if (data[i] == SLIP_END) {
+      frame[n++] = SLIP_ESC;
+      frame[n++] = SLIP_ESC_END;
+    } else if (data[i] == SLIP_ESC) {
+      frame[n++] = SLIP_ESC;
+      frame[n++] = SLIP_ESC_ESC;
+    } else {
+      frame[n++] = data[i];
+    }
+  }
+  frame[n++] = SLIP_END;
+  linkWrite(link, frame, n);
+}
+
+// Build the tablet-set JJ_SETORDER status message. One byte per chair:
 //
 //     bit:   7    6        5       4       3 2 1 0
 //            0  inverted  in use  up now   rank (0 = not jumped)
@@ -255,22 +422,62 @@ void buildStatusMessage(byte *msg) {
   }
 }
 
-// Send the status message:
+// Tablet set: send the status message
 //   - right away when anything changed (but not more than every MIN_SEND_GAP_MS)
 //   - otherwise every HEARTBEAT_MS so the tablet knows we're still here.
-void sendStatusIfNeeded(bool force) {
+void sendTabletStatus(int link) {
+  Link &L = links[link];
   byte msg[1 + NUM_CHAIRS];
   buildStatusMessage(msg);
 
   unsigned long now = millis();
-  bool changed      = memcmp(msg, lastSent, sizeof(msg)) != 0;
-  bool heartbeatDue = (now - lastSendAt) >= HEARTBEAT_MS;
-  bool gapOk        = (now - lastSendAt) >= MIN_SEND_GAP_MS;
+  bool changed      = memcmp(msg, L.lastStatus, sizeof(msg)) != 0;
+  bool heartbeatDue = (now - L.lastSendAt) >= HEARTBEAT_MS;
+  bool gapOk        = (now - L.lastSendAt) >= MIN_SEND_GAP_MS;
 
-  if (force || heartbeatDue || (changed && gapOk)) {
-    writeSLIP(msg, sizeof(msg));
-    memcpy(lastSent, msg, sizeof(msg));
-    lastSendAt = now;
+  if (L.sendNow || heartbeatDue || (changed && gapOk)) {
+    sendMessage(link, msg, sizeof(msg));
+    memcpy(L.lastStatus, msg, sizeof(msg));
+    L.lastSendAt = now;
+    L.sendNow = false;
+  }
+}
+
+// J432 set: the seats that are up, as one byte in J432's bit order
+// (J432's "SeatBits": only seats in use, 1 = up, whatever the seat style).
+byte j432SeatBits() {
+  byte bits = 0;
+  for (int chair = 0; chair < NUM_CHAIRS; chair++) {
+    if (chairInUse[chair] && chairIsUp(chair)) bits |= J432_CHAIR_BIT[chair];
+  }
+  return bits;
+}
+
+// J432 set: like J432's writeUSB(). Whenever a seat goes up or down, send
+// JJ_SETSTATE, then JJ_SETORDER as well unless every seat is down.
+void sendJ432Status(int link) {
+  Link &L = links[link];
+  byte bits = j432SeatBits();
+  if (!L.sendNow && L.seatBitsSent && bits == L.lastSeatBits) return;
+
+  byte state[2] = {J432_SETSTATE, bits};
+  sendMessage(link, state, 2);
+  if (bits != 0) {
+    byte order[1 + NUM_CHAIRS];
+    order[0] = J432_SETORDER;
+    for (int i = 0; i < NUM_CHAIRS; i++) order[1 + i] = jumpRank[J432_CHAIR_MAP[i]];
+    sendMessage(link, order, sizeof(order));
+  }
+  L.lastSeatBits = bits;
+  L.seatBitsSent = true;
+  L.sendNow = false;
+}
+
+void sendStatusToLinks() {
+  for (int link = 0; link < NUM_LINKS; link++) {
+    if (!links[link].connected) continue;
+    if (links[link].dialect == DIALECT_J432) sendJ432Status(link);
+    else                                     sendTabletStatus(link);
   }
 }
 
@@ -282,12 +489,12 @@ void printIfChanged() {
   buildStatusMessage(msg);
   if (memcmp(msg, lastPrinted, sizeof(msg)) != 0) {
     memcpy(lastPrinted, msg, sizeof(msg));
-    printOrder();
+    if (debugOn()) printOrder();
   }
 }
 
 // Reply to JJ_GETTIMER with every chair's reaction time (2 bytes each, high byte first).
-void sendTimers() {
+void sendTimers(int link) {
   byte msg[1 + 2 * NUM_CHAIRS];
   msg[0] = JJ_SETTIMER;
   for (int chair = 0; chair < NUM_CHAIRS; chair++) {
@@ -296,7 +503,7 @@ void sendTimers() {
     msg[1 + 2 * chair] = (t >> 8) & 0xFF;
     msg[2 + 2 * chair] = t & 0xFF;
   }
-  writeSLIP(msg, sizeof(msg));
+  sendMessage(link, msg, sizeof(msg));
 }
 
 
@@ -341,6 +548,13 @@ void updatePractice() {
     referenceAt = millis();
     referenceValid = true;
     startBeep(PRACTICE_BEEP_HZ);
+    // Tell the Display Box, so it can beep "go!" too if its buzzer is the one people hear.
+    for (int link = 0; link < NUM_LINKS; link++) {
+      if (links[link].connected && links[link].wantsGo && links[link].dialect == DIALECT_TABLET) {
+        byte go = JJ_PRACTICE;
+        sendMessage(link, &go, 1);
+      }
+    }
   }
 }
 
@@ -429,7 +643,7 @@ void checkResetButton() {
   } else if (pressed != resetIsPressed && (now - resetChangedAt) >= 20) {
     resetIsPressed = pressed;
     if (pressed) {
-      Serial.println("Reset button pressed");
+      if (debugOn()) Serial.println("Reset button pressed");
       clearRound();
     }
   }
@@ -437,49 +651,70 @@ void checkResetButton() {
 
 
 // ============================================================================
-//  RECEIVING  (tablet / display -> box)
+//  RECEIVING  (tablet / display / PC -> box)
 // ============================================================================
 
-// Act on one complete message.
-void handleMessage(const byte *msg, int length) {
-  if (length < 1) return;
+// New seat style. A new style can make seated people suddenly look "up",
+// so a change starts a fresh round and nobody gets a rank by accident.
+void applyStyle(const bool *inverted) {
+  bool changed = false;
+  for (int chair = 0; chair < NUM_CHAIRS; chair++) {
+    if (inverted[chair] != chairInverted[chair]) changed = true;
+    chairInverted[chair] = inverted[chair];
+  }
+  if (changed) clearRound();
+}
+
+// New list of seats in use. A change starts a fresh round.
+void applyMask(const bool *inUse) {
+  bool changed = false;
+  for (int chair = 0; chair < NUM_CHAIRS; chair++) {
+    if (inUse[chair] != chairInUse[chair]) changed = true;
+    chairInUse[chair] = inUse[chair];
+  }
+  if (changed) clearRound();
+}
+
+void applyPendingMask() {
+  if (havePendingMask) {
+    havePendingMask = false;
+    applyMask(pendingMask);
+  }
+}
+
+// A message in the tablet set (80-90).
+void handleTabletMessage(int link, const byte *msg, int length) {
   byte command = msg[0];
 
   if (command == JJ_RESET) {
-    writeSLIP(VERSION_REPLY, sizeof(VERSION_REPLY));
+    sendMessage(link, VERSION_REPLY, sizeof(VERSION_REPLY));
   }
   else if (command == JJ_SETSTYLE && length >= 2) {
-    bool changed = false;
-    for (int chair = 0; chair < NUM_CHAIRS; chair++) {
-      bool inverted = (msg[1] >> chair) & 1;
-      if (inverted != chairInverted[chair]) changed = true;
-      chairInverted[chair] = inverted;
-    }
-    // A new switch style can make seated people suddenly look "up".
-    // Start a fresh round so nobody gets a rank by accident.
-    if (changed) clearRound();
+    bool inverted[NUM_CHAIRS];
+    for (int chair = 0; chair < NUM_CHAIRS; chair++) inverted[chair] = (msg[1] >> chair) & 1;
+    applyStyle(inverted);
   }
   else if (command == JJ_SETMASK && length >= 2) {
-    bool changed = false;
-    for (int chair = 0; chair < NUM_CHAIRS; chair++) {
-      bool inUse = (msg[1] >> chair) & 1;
-      if (inUse != chairInUse[chair]) changed = true;
-      chairInUse[chair] = inUse;
-    }
-    if (changed) clearRound();
+    bool inUse[NUM_CHAIRS];
+    for (int chair = 0; chair < NUM_CHAIRS; chair++) inUse[chair] = (msg[1] >> chair) & 1;
+    havePendingMask = false;
+    applyMask(inUse);
   }
   else if (command == JJ_SETLATCH && length >= 2) {
     if (msg[1] == LATCH_FREEZE)    latchMode = LATCH_FREEZE;
     else if (msg[1] == LATCH_HOLD) latchMode = LATCH_HOLD;
     else                           latchMode = LATCH_OFF;
+    latchFromJ432 = false;
+    if (latchMode == LATCH_OFF) applyPendingMask();
     // Releasing the latch while everyone is seated clears the round straight away.
     // (The Display Box clears a held round by sending LATCH_OFF then LATCH_HOLD.)
     if (latchMode == LATCH_OFF && !anyChairUp()) clearRound();
   }
   else if (command == JJ_GETTIMER) {
-    sendTimers();
+    sendTimers(link);
   }
   else if (command == JJ_PRACTICE) {
+    links[link].wantsGo = true;
     startPractice();
   }
   // Anything else is ignored.
@@ -487,29 +722,250 @@ void handleMessage(const byte *msg, int length) {
   //       whether the tablet ever sends it and expects an answer.
 }
 
-// Read everything that has arrived over Bluetooth and unwrap the SLIP framing.
-void readBluetooth() {
-  while (SerialBT.available()) {
-    byte c = SerialBT.read();
+// A message in the old J432 set (0-10), handled the way J432's readUSB() did.
+void handleJ432Message(int link, const byte *msg, int length) {
+  byte command = msg[0];
 
-    if (c == SLIP_END) {                 // end of a message
-      if (rxLength > 0) handleMessage(rxMessage, rxLength);
-      rxLength = 0;
-      rxEscape = false;
-      continue;
+  if (command == J432_SETSTYLE && length >= 2) {
+    bool inverted[NUM_CHAIRS];
+    for (int chair = 0; chair < NUM_CHAIRS; chair++) {
+      inverted[chair] = !(msg[1] & J432_CHAIR_BIT[chair]);   // J432: bit set = classic seat (up = LOW)
     }
-    if (c == SLIP_ESC) {                 // next byte is an escaped special byte
-      rxEscape = true;
-      continue;
+    applyStyle(inverted);
+  }
+  else if (command == J432_SETMASK && length >= 2) {
+    bool inUse[NUM_CHAIRS];
+    for (int chair = 0; chair < NUM_CHAIRS; chair++) inUse[chair] = (msg[1] & J432_CHAIR_BIT[chair]) != 0;
+    if (latchMode != LATCH_OFF && latchFromJ432) {
+      // J432 kept the old seats while latched and switched when the latch came off.
+      memcpy(pendingMask, inUse, sizeof(pendingMask));
+      havePendingMask = true;
+    } else {
+      applyMask(inUse);
     }
-    if (rxEscape && c == SLIP_ESC_END) c = SLIP_END;
-    if (rxEscape && c == SLIP_ESC_ESC) c = SLIP_ESC;
-    rxEscape = false;
+  }
+  else if (command == J432_SETLATCH && length >= 2) {
+    if (msg[1] == 0) {
+      latchMode = LATCH_OFF;
+      latchFromJ432 = false;
+      applyPendingMask();
+      // As in J432, the order then clears by itself once everyone is seated.
+    } else {
+      latchMode = LATCH_HOLD;   // J432's latch: new jumps still count, nothing clears
+      latchFromJ432 = true;
+    }
+  }
+  else if (command == J432_VERSION && length == 1) {
+    sendMessage(link, J432_VERSION_REPLY, sizeof(J432_VERSION_REPLY));
+  }
+  // J432_RESET, GETORDER, GETTIMER and PRACTICE: J432 ignored these, and so do we.
+}
 
-    if (rxLength < SLIP_MAX) rxMessage[rxLength++] = c;
-    else rxLength = 0;                   // too long: throw it away
+// Act on one complete message, and remember which message set the device speaks.
+void handleMessage(int link, const byte *msg, int length) {
+  if (length < 1) return;
+  Link &L = links[link];
+  byte command = msg[0];
+  bool tabletSet = (command >= JJ_RESET && command <= JJ_PRACTICE);
+  bool j432Set   = (command <= J432_PRACTICE);
+  if (!tabletSet && !j432Set) return;   // not a JumpJudge message
+
+  // The first message from the PC on the USB cable: switch that cable from
+  // debug text to the protocol.
+  if (link == LINK_USB && !L.connected) {
+    L.connected = true;
+    L.sendNow = true;
+  }
+  byte dialect = tabletSet ? DIALECT_TABLET : DIALECT_J432;
+  if (L.dialect != dialect) {
+    L.dialect = dialect;
+    L.seatBitsSent = false;
+    L.sendNow = true;
+  }
+
+  if (tabletSet) handleTabletMessage(link, msg, length);
+  else           handleJ432Message(link, msg, length);
+}
+
+// Feed one received byte through the SLIP unwrapping for that connection.
+void receiveByte(int link, byte c) {
+  Link &L = links[link];
+  if (c == SLIP_END) {                 // end of a message
+    if (L.rxLength > 0) handleMessage(link, L.rx, L.rxLength);
+    L.rxLength = 0;
+    L.rxEscape = false;
+    return;
+  }
+  if (c == SLIP_ESC) {                 // next byte is an escaped special byte
+    L.rxEscape = true;
+    return;
+  }
+  if (L.rxEscape && c == SLIP_ESC_END) c = SLIP_END;
+  if (L.rxEscape && c == SLIP_ESC_ESC) c = SLIP_ESC;
+  L.rxEscape = false;
+
+  if (L.rxLength < SLIP_MAX) L.rx[L.rxLength++] = c;
+  else L.rxLength = 0;                 // too long: throw it away
+}
+
+// Forget everything about a connection (used when it connects or disconnects).
+void resetLink(int link) {
+  Link &L = links[link];
+  memset(&L, 0, sizeof(L));
+  L.dialect = (link == LINK_USB) ? DIALECT_J432 : DIALECT_TABLET;   // J432 spoke the PC protocol on USB
+}
+
+// Notice a Bluetooth device connecting or disconnecting.
+void updateConnection(int link, bool connectedNow) {
+  if (connectedNow == links[link].connected) return;
+  resetLink(link);
+  links[link].connected = connectedNow;
+  links[link].sendNow = connectedNow;   // tell a new device the status straight away
+  if (debugOn()) {
+    Serial.print(LINK_NAME[link]);
+    Serial.println(connectedNow ? " device connected" : " device disconnected");
   }
 }
+
+
+// ============================================================================
+//  BLUETOOTH LOW ENERGY  (acts like the HC-10 module in the old box)
+// ============================================================================
+
+#if ENABLE_BLE
+
+// Bytes the BLE device wrote to FFE1 go to loop() through a queue
+// (the BLE callbacks run in the Bluetooth task, not in loop()).
+void bleReceived(const uint8_t *data, size_t length) {
+  for (size_t i = 0; i < length; i++) xQueueSend(bleRxQueue, &data[i], 0);
+}
+
+#if NEW_BLE_LIBRARY
+// ---- "esp32" board package 4.x (new BLE library) ----
+
+void startBle() {
+  bleRxQueue = xQueueCreate(512, sizeof(byte));
+  BLE.begin(BLUETOOTH_NAME);
+  BLEServer server = BLE.createServer();
+
+  server.onConnect([](BLEServer &s, const BLEConnInfo &conn) {
+    bleConnected = true;
+    if (debugOn()) {
+      Serial.print("Connected to central: ");      // like BleQuizBox did
+      Serial.println(conn.getAddress().toString());
+    }
+  });
+  server.onDisconnect([](BLEServer &s, const BLEConnInfo &conn, uint8_t reason) {
+    bleConnected = false;
+    bleAdvertiseAgain = true;                       // like the HC-10: be ready for the next device
+    if (debugOn()) {
+      Serial.print("Disconnected from central: ");
+      Serial.println(conn.getAddress().toString());
+    }
+  });
+
+  BLEService service = server.createService(BLEUUID(HC10_SERVICE_UUID));
+  bleChar = service.createCharacteristic(
+      BLEUUID(HC10_CHAR_UUID),
+      BLEProperty::Read | BLEProperty::Write | BLEProperty::WriteNR | BLEProperty::Notify,
+      BLEPermission::ReadWriteOpen);
+  bleChar.setDescription("HMSoft");                 // the label HC-10/HM-10 modules give FFE1
+  bleChar.onWrite([](BLECharacteristic &c, const BLEConnInfo &conn) {
+    size_t length = 0;
+    const uint8_t *data = c.getValue(&length);
+    bleReceived(data, length);
+  });
+  server.start();
+
+  BLEAdvertising advertising = BLE.getAdvertising();
+  advertising.addServiceUUID(BLEUUID(HC10_SERVICE_UUID));
+  advertising.setName(BLUETOOTH_NAME);
+  advertising.setScanResponse(true);
+  advertising.start();
+}
+
+void bleAdvertise() {
+  BLE.startAdvertising();
+}
+
+#else
+// ---- "esp32" board package 2.x / 3.x (original BLE library) ----
+
+class QuizBoxServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *server) override {
+    bleConnected = true;
+  }
+  void onDisconnect(BLEServer *server) override {
+    bleConnected = false;
+    bleAdvertiseAgain = true;           // like the HC-10: be ready for the next device
+  }
+  // These two only add the device's address to the debug text (like BleQuizBox did).
+  void onConnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) {
+    if (debugOn()) {
+      Serial.print("Connected to central: ");
+      Serial.println(BLEAddress(param->connect.remote_bda).toString().c_str());
+    }
+  }
+  void onDisconnect(BLEServer *server, esp_ble_gatts_cb_param_t *param) {
+    if (debugOn()) {
+      Serial.print("Disconnected from central: ");
+      Serial.println(BLEAddress(param->disconnect.remote_bda).toString().c_str());
+    }
+  }
+};
+
+class QuizBoxCharCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *characteristic) override {
+    bleReceived(characteristic->getData(), characteristic->getLength());
+  }
+};
+
+void startBle() {
+  bleRxQueue = xQueueCreate(512, sizeof(byte));
+  BLEDevice::init(BLUETOOTH_NAME);
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new QuizBoxServerCallbacks());
+
+  BLEService *service = bleServer->createService(BLEUUID(HC10_SERVICE_UUID));
+  bleChar = service->createCharacteristic(
+      BLEUUID(HC10_CHAR_UUID),
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_WRITE |
+      BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_NOTIFY);
+  bleChar->addDescriptor(new BLE2902());               // lets the device turn notifications on
+  BLEDescriptor *label = new BLEDescriptor(BLEUUID((uint16_t)0x2901));
+  label->setValue("HMSoft");                           // the label HC-10/HM-10 modules give FFE1
+  bleChar->addDescriptor(label);
+  bleChar->setCallbacks(new QuizBoxCharCallbacks());
+  service->start();
+
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  advertising->addServiceUUID(BLEUUID(HC10_SERVICE_UUID));
+  advertising->setScanResponse(true);
+  BLEDevice::startAdvertising();
+}
+
+void bleAdvertise() {
+  BLEDevice::startAdvertising();
+}
+
+#endif  // NEW_BLE_LIBRARY
+
+void serviceBle() {
+  updateConnection(LINK_BLE, bleConnected);
+  byte c;
+  while (xQueueReceive(bleRxQueue, &c, 0) == pdTRUE) receiveByte(LINK_BLE, c);
+
+  // After a disconnect, wait half a second, then advertise again.
+  if (bleAdvertiseAgain) {
+    bleAdvertiseAgain = false;
+    bleDisconnectedAt = millis();
+  }
+  if (bleDisconnectedAt != 0 && millis() - bleDisconnectedAt >= 500) {
+    bleDisconnectedAt = 0;
+    if (!bleConnected) bleAdvertise();
+  }
+}
+#endif
 
 
 // ============================================================================
@@ -523,10 +979,12 @@ void setup() {
     pinMode(CHAIR_PINS[chair], INPUT_PULLUP);
   }
   pinMode(RESET_BUTTON_PIN, INPUT_PULLUP);
-  pinMode(BUZZER_PIN, OUTPUT);
+  if (BUZZER_PIN >= 0) pinMode(BUZZER_PIN, OUTPUT);
   pinMode(LED_PIN, OUTPUT);
 
-  // Defaults until the tablet / Display Box says otherwise:
+  for (int link = 0; link < NUM_LINKS; link++) resetLink(link);
+
+  // Defaults until the tablet / Display Box / PC says otherwise:
   // all 8 chairs in use, switch closed (LOW) = jumped.
   // TODO: check the default against the real seats. In J432 the "classic"
   //       seats count as jumped when the pin reads LOW, which matches this.
@@ -544,20 +1002,45 @@ void setup() {
   // The shuffle in recordNewJumps() is fair even without a random seed;
   // it only has to avoid always checking the same chair first.
 
-  // TODO: the old box used an HC-10 module, which is
-  //       Bluetooth LOW ENERGY (BLE), but this sketch uses Bluetooth Classic
-  //       (like the earlier ESP32 version, whose notes say it worked with the
-  //       tablet). If the tablet can't find "QuizBox5", the app probably
-  //       expects BLE, and the box would need to act like an HC-10 (service
-  //       FFE0, characteristic FFE1) instead. Check with the old box and the
-  //       free "nRF Connect" phone app before changing anything.
+#if ENABLE_CLASSIC
   SerialBT.begin(BLUETOOTH_NAME);
+#endif
+#if ENABLE_BLE
+  startBle();
+#endif
+
+  Serial.println();
   Serial.print("Quiz Box ready. Bluetooth name: ");
   Serial.println(BLUETOOTH_NAME);
+#if ENABLE_BLE
+  Serial.println("  BLE: HC-10 style, service FFE0, characteristic FFE1");
+#endif
+#if ENABLE_CLASSIC
+  Serial.println("  Classic: serial port (SPP)");
+#endif
+
+#if ENABLE_USB_PC
+  // J432 said "hello" to the PC program at power-on. Do the same.
+  // (In the serial monitor this shows up as a couple of odd characters.)
+  byte hello = J432_RESET;
+  sendMessage(LINK_USB, &hello, 1);
+  Serial.println();
+#endif
 }
 
 void loop() {
-  readBluetooth();        // 1. commands from the tablet / Display Box
+  // 1. Commands from the tablet / Display Box / PC, and connects / disconnects
+#if ENABLE_USB_PC
+  while (Serial.available()) receiveByte(LINK_USB, Serial.read());
+#endif
+#if ENABLE_CLASSIC
+  updateConnection(LINK_CLASSIC, SerialBT.hasClient());
+  while (SerialBT.available()) receiveByte(LINK_CLASSIC, SerialBT.read());
+#endif
+#if ENABLE_BLE
+  serviceBle();
+#endif
+
   checkResetButton();     // 2. manual reset
   readChairSwitches();    // 3. debounce the seat switches
   updatePractice();       // 4. practice-mode "go!" beep
@@ -566,9 +1049,10 @@ void loop() {
   updateBeep();           // 7. stop the beep after 100 ms
   printIfChanged();       // 8. debug output on the USB serial monitor
 
-  // 9. Tell the connected device. When something newly connects, send
-  //    straight away so it doesn't have to wait for the heartbeat.
-  bool connected = SerialBT.hasClient();
-  if (connected) sendStatusIfNeeded(!wasConnected);
-  wasConnected = connected;
+  // 9. Tell everything that's connected (straight away when something
+  //    newly connects, so it doesn't have to wait for the heartbeat).
+  sendStatusToLinks();
+#if ENABLE_BLE
+  bleFlush();
+#endif
 }
